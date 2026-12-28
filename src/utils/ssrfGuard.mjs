@@ -9,12 +9,11 @@
 // `exse-001.ntu.internal.`) and read the outcome off the error messages.
 //
 // Two rules follow from that:
-//   1. Never fetch a target that resolves to an internal address.
+//   1. Enforce the port and address policy before connecting on every hop.
 //   2. Keep the failure reason out of the response: status, body and error headers are
 //      identical for every failure, so the caller cannot read *why* it failed. Response
-//      *timing* still differs (a blocked internal target fails fast, a reachable public host
-//      is slower) — an accepted residual, since internal addresses are refused before any
-//      fetch, so timing only reveals public-host reachability.
+//      timing can still reflect DNS and allowed connections. Publicly numbered campus
+//      hosts can have different reachability from the server than from the Internet.
 
 import net from 'node:net'
 import dns from 'node:dns/promises'
@@ -84,9 +83,15 @@ const DENY_V4 = [
   ['240.0.0.0', 4],    // reserved, incl. 255.255.255.255
 ]
 
-const isDeniedV4 = (ip) => {
+// Only the NTU range has exceptions. A trusted name must still pass all other
+// address checks, including when it has multiple DNS answers.
+const NTU_OGC_HOSTS = new Set(['ecodata.odb.ntu.edu.tw', 'seaimage.oc.ntu.edu.tw'])
+export const CAMPUS_MAP_HOST = 'map.ntu.edu.tw'
+
+const isDeniedV4 = (ip, allowNtu) => {
   const ipInt = ipv4ToInt(ip)
   if (ipInt === null) return true // unparseable -> fail closed
+  if (inCidr4(ipInt, '140.112.0.0', 16)) return !allowNtu
   return DENY_V4.some(([base, bits]) => inCidr4(ipInt, base, bits))
 }
 
@@ -127,7 +132,7 @@ const ipv6Groups = (ip) => {
   return groups
 }
 
-const isDeniedV6 = (ip) => {
+const isDeniedV6 = (ip, allowNtu) => {
   const g = ipv6Groups(ip)
   if (g === null) return true // unparseable -> fail closed
 
@@ -137,9 +142,11 @@ const isDeniedV6 = (ip) => {
   // IPv4-mapped / IPv4-compatible: classify the embedded IPv4 instead.
   if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0xffff || g[5] === 0)) {
     const v4 = `${(g[6] >>> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >>> 8) & 0xff}.${g[7] & 0xff}`
-    return isDeniedV4(v4)
+    return isDeniedV4(v4, allowNtu)
   }
 
+  if (g[0] === 0x2002) return true // 2002::/16 6to4
+  if (g[0] === 0x2001 && g[1] === 0) return true // 2001::/32 Teredo
   if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7 unique-local
   if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
   if ((g[0] & 0xffc0) === 0xfec0) return true // fec0::/10 deprecated site-local
@@ -154,7 +161,8 @@ const isDeniedV6 = (ip) => {
   return false
 }
 
-const isDeniedIp = (ip) => net.isIP(ip) === 6 ? isDeniedV6(ip) : isDeniedV4(ip)
+const isDeniedIp = (ip, allowNtu = false) =>
+  net.isIP(ip) === 6 ? isDeniedV6(ip, allowNtu) : isDeniedV4(ip, allowNtu)
 
 // ---- public API -------------------------------------------------------------------------
 
@@ -187,19 +195,31 @@ export async function assertSafeUrl (input) {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new BlockedTargetError(`scheme-not-allowed:${url.protocol}`)
   }
+  // WHATWG URL clears the port only for the scheme's default (HTTP 80 / HTTPS 443).
+  if (url.port !== '') throw new BlockedTargetError(`port-not-allowed:${url.protocol}${url.port}`)
 
   const host = normalizeHost(url.hostname)
   if (host === '') throw new BlockedTargetError('empty-host')
+  if (url.hostname.endsWith('.')) {
+    url.hostname = host
+    if (url.hostname !== host) throw new BlockedTargetError('ambiguous-host')
+  }
   if (DENIED_NAMES.has(host)) throw new BlockedTargetError(`denied-name:${host}`)
   if (DENIED_SUFFIXES.some((s) => host.endsWith(s))) {
     throw new BlockedTargetError(`denied-suffix:${host}`)
+  }
+  // The campus map shares its host with other university applications. Only
+  // allow the published WMS endpoint. The route supplies GetCapabilities
+  // parameters itself, so a redirect cannot supply a different operation.
+  if (host === CAMPUS_MAP_HOST && (url.protocol !== 'https:' ||
+      url.pathname !== '/geoNtuPublic/wms' || url.search || url.hash || url.username || url.password)) {
+    throw new BlockedTargetError('campus-map-endpoint')
   }
 
   // Literal IP: classify directly, never send it to DNS.
   if (net.isIP(host) !== 0) {
     const fam = net.isIP(host)
     if (isDeniedIp(host)) throw new BlockedTargetError(`denied-ip-literal:${host}`)
-    url.hostname = fam === 6 ? `[${host}]` : host
     return { url, address: host, family: fam }
   }
 
@@ -212,13 +232,13 @@ export async function assertSafeUrl (input) {
   }
   if (!addresses.length) throw new BlockedTargetError(`dns-empty:${host}`)
 
+  const allowNtu = NTU_OGC_HOSTS.has(host) || host === CAMPUS_MAP_HOST
   for (const { address } of addresses) {
-    if (isDeniedIp(address)) {
+    if (isDeniedIp(address, allowNtu)) {
       throw new BlockedTargetError(`denied-resolved-ip:${host}->${address}`)
     }
   }
 
-  url.hostname = host
   // Pin to a validated address: fetch() re-resolves the name independently, so without this a
   // rebind between validation and connect could still reach an internal target. Every returned
   // address passed the check above, so the first is safe to pin.

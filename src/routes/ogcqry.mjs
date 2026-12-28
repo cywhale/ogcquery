@@ -1,5 +1,6 @@
+import { isIP } from 'node:net'
 import { Agent, fetch } from 'undici'
-import { assertSafeUrl, BlockedTargetError, pinnedLookup } from '../utils/ssrfGuard.mjs'
+import { assertSafeUrl, BlockedTargetError, CAMPUS_MAP_HOST, pinnedLookup } from '../utils/ssrfGuard.mjs'
 import { buildLayerMatcher, layerMatches } from '../utils/layerMatcher.mjs'
 import { scanXmlLimits } from '../utils/xmlGuard.mjs'
 import { parseXmlBounded } from '../utils/boundedXmlParse.mjs'
@@ -7,6 +8,15 @@ import { parseXmlBounded } from '../utils/boundedXmlParse.mjs'
 export const autoPrefix = '/ogcquery'
 
 const GENERIC_UPSTREAM_ERROR = 'could not retrieve OGC capabilities from the requested url'
+
+// Local nginx overwrites X-Real-IP with its TCP peer. X-Forwarded-For can
+// contain caller-supplied entries, so don't use req.ip for incident logs.
+function sourceIp (req) {
+  const peer = req.socket.remoteAddress
+  const forwarded = req.headers['x-real-ip']
+  const local = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
+  return local && typeof forwarded === 'string' && isIP(forwarded) ? forwarded : peer
+}
 
 // Bound the work a single (caller-chosen, possibly hostile) upstream can impose: an overall
 // fetch deadline and a cap on decoded response bytes. Fastify's requestTimeout only covers
@@ -32,16 +42,14 @@ export default async function ogcqry (fastify, opts) {
     if (err.validation) {
       return reply.code(400).send({ Error: 'invalid request parameters' })
     }
-    fastify.log.error(`ogcquery error (${err.ogcReason ?? err.message})`)
+    req.log.error({ sourceIp: sourceIp(req), reason: err.ogcReason ?? err.message }, 'ogcquery error')
     return reply.code(502).send({ Error: GENERIC_UPSTREAM_ERROR })
   })
 
   // Everything past URL validation fails the same way on purpose: status, body and error
   // headers are identical whether the host is non-existent, live-but-not-OGC, or a blocked
-  // internal address, so the response cannot be used as an internal-host enumeration oracle
-  // (as it was against *.ntu.internal on 2026-09-21). Response *timing* still differs and is an
-  // accepted residual: internal addresses are refused before any fetch, so timing only reveals
-  // public-host reachability.
+  // address. Timing can still vary with DNS and permitted upstream connections.
+  // Campus hosts may be reachable differently here, even on public IPs.
   const upstreamFailure = (reason) => {
     const err = new Error(GENERIC_UPSTREAM_ERROR)
     err.statusCode = 502
@@ -53,7 +61,7 @@ export default async function ogcqry (fastify, opts) {
     type: 'object',
     properties: {
       url: { type: 'string',
-             description: 'URL of WMS/WMTS server, e.g. https://gibs.earthdata.nasa.gov/wmts/epsg4326/best/wmts.cgi',
+             description: 'WMS/WMTS URL (HTTP port 80 or HTTPS port 443 only), e.g. https://gibs.earthdata.nasa.gov/wmts/epsg4326/best/wmts.cgi',
       },
       type: { type: 'string',
               description: 'OGC service type, e.g. WMTS (supported WMS or WMTS)',
@@ -124,7 +132,6 @@ export default async function ogcqry (fastify, opts) {
 
   const rejectTarget = (err, what) => {
     const reason = err instanceof BlockedTargetError ? err.reason : err.message
-    fastify.log.warn(`OGC capability ${what} rejected (${reason})`)
     return upstreamFailure(`blocked-${what}:${reason}`)
   }
 
@@ -171,12 +178,18 @@ export default async function ogcqry (fastify, opts) {
       throw rejectTarget(err, 'target')
     }
 
-    let current = `${target.href}?service=${service}&request=GetCapabilities`
     // One deadline for the whole redirect chain, plus a shorter per-hop timeout, so a chain
     // of slow-but-under-per-hop redirects cannot add up to minutes (5 hops * 20s otherwise).
     const overall = AbortSignal.timeout(OVERALL_TIMEOUT_MS)
 
     for (let hop = 0; ; hop++) {
+      // Keep third-party redirect queries intact. The campus exception only
+      // accepts a bare endpoint, so supply the operation even after a redirect.
+      if (hop === 0 || target.hostname === CAMPUS_MAP_HOST) {
+        target.search = `service=${service}&request=GetCapabilities`
+      }
+      target.hash = ''
+      const current = target.href
       fastify.log.info("Fetch OGC capability url: " + current + " and host: " + target.hostname)
       // Determine if SSL verification should be disabled for this request
       const rejectUnauthorized = shouldRejectUnauthorized(target.hostname)
@@ -210,7 +223,6 @@ export default async function ogcqry (fastify, opts) {
         } catch (err) {
           throw rejectTarget(err, 'redirect')
         }
-        current = target.href
         continue
       }
 
@@ -621,7 +633,7 @@ export default async function ogcqry (fastify, opts) {
       }
       const layerMatcher = buildLayerMatcher(req.query.layer)
 
-      const url = qryurl.href //discard hash and search
+      const url = qryurl.href
 
       let data = await getCapabilities(url, selectedService)
       let key_capabilities = Object.keys(data)[0]
