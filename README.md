@@ -25,9 +25,16 @@ https://api.odb.ntu.edu.tw/ogcquery/capability
 ```
 
 Include these parameters as query string:
-- url: The URL of the WMS/WMTS service.
+- url: The WMS/WMTS service URL. Use HTTP on port 80 or HTTPS on port 443.
 - type: The type of the service, either WMS or WMTS.
 - layer: (optional) The name of the specific layer (can be filtered by wildcard *).
+
+See [tested WMS/WMTS endpoints for hidy and APIverse (繁中)](docs/ogc-services.zh-TW.md).
+Custom public services are supported. The same restrictions apply to every
+redirect and every DNS answer. Private addresses, 6to4 and Teredo are blocked.
+Within `140.112.0.0/16`, use `ecodata.odb.ntu.edu.tw`, `seaimage.oc.ntu.edu.tw`
+or the public campus WMS at `https://map.ntu.edu.tw/geoNtuPublic/wms`.
+Direct NTU IP addresses are blocked. The decoded XML limit is 8 MiB.
 
 For example:
 
